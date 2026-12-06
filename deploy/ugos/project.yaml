@@ -5,6 +5,7 @@ support_arch:
   - amd64
 product_series:
   - nasync
+  - homeagent
 supports:
   - app
   - pc
