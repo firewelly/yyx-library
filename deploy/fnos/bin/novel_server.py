@@ -1010,7 +1010,12 @@ function doLogin(){
   } catch (e) { err.textContent = '登录失败：' + e; }
   return false;
 }
-document.getElementById('f').addEventListener('submit', doLogin);
+document.getElementById('f').addEventListener('submit', function(ev){
+  // 必须 preventDefault：addEventListener 里 return false 不阻止表单默认提交，
+  // 否则错口令时页面会被原生 GET 刷新（URL 变 /?），错误提示瞬间丢失。
+  ev.preventDefault();
+  doLogin();
+});
 </script>""")
     return _page_skeleton("YYX书库 · 访问验证", body)
 

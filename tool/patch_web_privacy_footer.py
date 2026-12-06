@@ -8,6 +8,11 @@
   NasOC 相同的做法——在 HTML 壳底部注入常驻链接，任何 Flutter 路由
   （登录/书架/阅读器）下都可见、可点击，新窗口打开 /privacy 全文。
 
+位置（2026-12-06 E2E 修正）：
+  - 桌面：右下角 right:84px（避让 + 悬浮按钮）
+  - 移动（≤600px）：左下角、bottom:76px —— 避让底部导航栏与右下 + 按钮
+    （E2E 实测原位置会压住底部导航「统计/标签」）
+
 幂等：已注入（含 privacy-footer-guard 标记）则跳过。
 用法：python3 patch_web_privacy_footer.py <web_dir|index.html>
 """
@@ -18,11 +23,13 @@ MARKER = "privacy-footer-guard"
 
 FOOTER = """
 <!-- privacy-footer-guard：应用内常驻隐私政策入口（绿联安全测试 中危-3 要求）。
-     固定在视口右下角，任何 Flutter 路由下可见；/privacy 由 novel_server 渲染全文。 -->
-<div id="privacy-footer-guard" style="position:fixed;right:84px;bottom:12px;z-index:2147483647;font:12px/1.6 -apple-system,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;">
-  <a href="/privacy" target="_blank" rel="noopener"
-     style="display:inline-block;padding:5px 14px;border-radius:999px;background:rgba(17,24,39,.62);color:#fff;text-decoration:none;opacity:.9;box-shadow:0 1px 4px rgba(0,0,0,.25);">隐私政策 / Privacy Policy</a>
-</div>
+     桌面右下角（避让 + 按钮）；移动端左下角悬浮于底部导航之上；/privacy 本地渲染全文。 -->
+<style>
+#privacy-footer-guard{position:fixed;right:84px;bottom:12px;z-index:2147483647;font:12px/1.6 -apple-system,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;}
+#privacy-footer-guard a{display:inline-block;padding:5px 14px;border-radius:999px;background:rgba(17,24,39,.62);color:#fff;text-decoration:none;opacity:.9;box-shadow:0 1px 4px rgba(0,0,0,.25);white-space:nowrap;}
+@media (max-width:600px){#privacy-footer-guard{left:12px;right:auto;bottom:76px;}}
+</style>
+<div id="privacy-footer-guard"><a href="/privacy" target="_blank" rel="noopener">隐私政策 / Privacy Policy</a></div>
 """
 
 
