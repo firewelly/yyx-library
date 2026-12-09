@@ -26,10 +26,10 @@ FOOTER = """
      桌面右下角（避让 + 按钮）；移动端左下角悬浮于底部导航之上；/privacy 本地渲染全文。 -->
 <style>
 #privacy-footer-guard{position:fixed;right:84px;bottom:12px;z-index:2147483647;font:12px/1.6 -apple-system,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;}
-#privacy-footer-guard a{display:inline-block;padding:5px 14px;border-radius:999px;background:rgba(17,24,39,.62);color:#fff;text-decoration:none;opacity:.9;box-shadow:0 1px 4px rgba(0,0,0,.25);white-space:nowrap;}
+#privacy-footer-guard a{display:inline-block;padding:5px 12px;border-radius:999px;background:rgba(17,24,39,.62);color:#fff;text-decoration:none;opacity:.9;box-shadow:0 1px 4px rgba(0,0,0,.25);white-space:nowrap;margin-left:6px;}
 @media (max-width:600px){#privacy-footer-guard{left:12px;right:auto;bottom:76px;}}
 </style>
-<div id="privacy-footer-guard"><a href="/privacy" target="_blank" rel="noopener">隐私政策 / Privacy Policy</a></div>
+<div id="privacy-footer-guard"><a href="/privacy" target="_blank" rel="noopener">隐私政策</a><a href="/import" target="_blank" rel="noopener">批量入库</a></div>
 """
 
 

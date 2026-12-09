@@ -22,6 +22,22 @@ allow_add_access_path: true
 permissions:
   - NETWORK.ACCESS_INTERNET
 parameters:
+  - key: LIBRARY_PATH
+    type: path
+    required: true
+    changeable: true
+    i18n:
+      en-US:
+        name: Novel Directory (for bulk import)
+        description: >-
+          A directory containing TXT novels. Mounted read-only into the app at
+          /library; the bulk-import page scans it, detects chapters and fills the
+          library. You can change it later and re-run the import.
+      zh-CN:
+        name: 小说目录（用于批量入库）
+        description: >-
+          存放 TXT 小说的目录，只读挂载到应用内 /library，供「批量入库」页扫描、
+          自动识别章节并写入书库。之后可修改该参数并重新执行导入。
   - key: WEB_PIN
     type: password
     required: true

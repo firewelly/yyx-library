@@ -8,9 +8,12 @@ services:
     volumes:
       - ./db:/app/db
       - ./state:/app/state
+      # 批量入库扫描目录（安装参数 LIBRARY_PATH；只读挂载到 /library）
+      - ${LIBRARY_PATH}:/library:ro
     environment:
       - TZ={{.TZ}}
       - WEB_PIN=${WEB_PIN}
+      - LIBRARY_ROOTS=/library
     healthcheck:
       test: ["CMD", "python3", "-c", "import urllib.request as u; u.urlopen(\"http://127.0.0.1:12702/api/health\", timeout=5)"]
       interval: 60s

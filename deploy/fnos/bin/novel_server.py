@@ -479,6 +479,405 @@ def api_stats():
 # ============================================================
 
 
+# ============================================================
+# 批量入库（扫描 NAS 挂载目录中的 TXT；支持同名合并）
+# ============================================================
+# 与客户端 lib/services/chapter_parser.dart / import_service.dart 规则一致：
+#   - 书名 = 文件名去扩展名，_/- 替换为空格
+#   - 编码探测：UTF-8(严格) → GB18030 → Big5 → UTF-8(替换)
+#   - 章节识别：第X章/节/回/卷、Chapter N、N.、卷X；标题行 ≤50 字且无句中标点
+#   - 排序：有编号按编号、无编号按原文顺序；标题/内容去重后重新编号
+#   - 正文：<4096 字明文，否则 gzip blob（读取端自适应）
+#   - 单文件 >100MB 跳过（与客户端上限一致）
+#   - merge=True 时同名书籍追加新章节（按章节标题去重），否则跳过重复书名
+
+IMPORT_JOB = {
+    "running": False, "phase": "idle", "total": 0, "scanned": 0,
+    "imported": 0, "merged": 0, "skipped": 0, "errors": 0,
+    "current": "", "startedAt": None, "finishedAt": None,
+    "message": "", "cancel": False, "path": "", "merge": True,
+}
+IMPORT_LOCK = threading.Lock()
+IMPORT_THREAD = None
+
+_IMP_NUM = r"[一二三四五六七八九十百千万零〇壹贰叁肆伍陆柒捌玖拾佰仟萬億\d]+"
+_IMP_PATS = [
+    re.compile(r"^第" + _IMP_NUM + r"章\s*.+", re.I),
+    re.compile(r"^第" + _IMP_NUM + r"节\s*.+", re.I),
+    re.compile(r"^第" + _IMP_NUM + r"回\s*.+", re.I),
+    re.compile(r"^第" + _IMP_NUM + r"卷\s*.+", re.I),
+    re.compile(r"^[Cc]hapter\s+\d+.*", re.I),
+    re.compile(r"^\d+[、.．]\s*\S+"),
+    re.compile(r"^卷" + _IMP_NUM + r"\s*.+", re.I),
+]
+_IMP_EXTRACT = [
+    re.compile(r"第(" + _IMP_NUM + r")章"),
+    re.compile(r"第(" + _IMP_NUM + r")节"),
+    re.compile(r"第(" + _IMP_NUM + r")回"),
+    re.compile(r"[Cc]hapter\s+(\d+)"),
+    re.compile(r"^(\d+)[、.．]"),
+    re.compile(r"^(\d+)$"),
+]
+_IMP_PUNCT = re.compile(r"[。，！？；、“”‘’「」《》]")
+_IMP_CN = {"零": 0, "〇": 0, "一": 1, "壹": 1, "二": 2, "贰": 2, "三": 3, "叁": 3,
+           "四": 4, "肆": 4, "五": 5, "伍": 5, "六": 6, "陆": 6, "七": 7, "柒": 7,
+           "八": 8, "捌": 8, "九": 9, "玖": 9, "十": 10, "拾": 10, "百": 100,
+           "佰": 100, "千": 1000, "仟": 1000, "万": 10000, "萬": 10000,
+           "亿": 100000000, "億": 100000000}
+
+
+def _imp_cn2int(s):
+    if not s:
+        return 0
+    if s.isdigit():
+        return int(s)
+    if s in ("十", "拾"):
+        return 10
+    result, unit, last, has_unit = 0, 1, 0, False
+    for ch in reversed(s):
+        v = _IMP_CN.get(ch)
+        if v is None:
+            continue
+        if v >= 10:
+            has_unit = True
+            if v > unit:
+                unit = v
+                last = 0
+            else:
+                unit = v
+        else:
+            result += v * unit
+            last = v
+    return result
+
+
+def _imp_extract_num(title):
+    for pat in _IMP_EXTRACT:
+        m = pat.search(title)
+        if m:
+            n = _imp_cn2int(m.group(1))
+            if n > 0:
+                return n
+    return 0
+
+
+def _imp_decode(b):
+    sample = b[:65536]
+    for enc in ("utf-8", "gb18030", "big5"):
+        try:
+            sample.decode(enc, "strict")
+            return b.decode(enc, "strict" if enc != "utf-8" else "replace")
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return b.decode("utf-8", "replace")
+
+
+def _imp_parse(text, book_title):
+    lines = re.split(r"\r?\n", text)
+    chapters = []
+    cur = {"title": "", "num": 0, "lines": [], "orig": 0}
+
+    def clean(ls):
+        s, e = 0, len(ls) - 1
+        while s < len(ls) and not ls[s].strip():
+            s += 1
+        while e > s and not ls[e].strip():
+            e -= 1
+        if s > e:
+            return ""
+        return "\n".join(ls[s:e + 1])
+
+    def flush():
+        content = clean(cur["lines"])
+        if content:
+            chapters.append({"title": cur["title"] or "第%d章" % (len(chapters) + 1),
+                             "num": cur["num"] or (len(chapters) + 1),
+                             "content": content, "orig": len(chapters) + 1})
+        cur["title"], cur["num"], cur["lines"] = "", 0, []
+
+    for raw in lines:
+        line = raw.strip()
+        if not line:
+            cur["lines"].append(raw)
+            continue
+        if len(line) <= 50 and not _IMP_PUNCT.search(line) and any(p.match(line) for p in _IMP_PATS):
+            flush()
+            cur["title"] = line
+            cur["num"] = _imp_extract_num(line)
+        else:
+            cur["lines"].append(raw)
+    flush()
+
+    if not chapters:
+        whole = clean(lines)
+        if whole:
+            chapters.append({"title": book_title or "全文", "num": 1,
+                             "content": whole, "orig": 1})
+
+    withn = [c for c in chapters if c["num"] > 0]
+    without = [c for c in chapters if c["num"] <= 0]
+    withn.sort(key=lambda c: c["num"])
+    without.sort(key=lambda c: c["orig"])
+    seen_t, seen_h, out = set(), set(), []
+    for c in withn + without:
+        if c["title"] in seen_t:
+            continue
+        seen_t.add(c["title"])
+        h = 0
+        for ch in c["content"][:1000]:
+            h = (h * 31 + ord(ch)) & 0xFFFFFFFF
+        key = "%d-%d" % (h, len(c["content"]))
+        if key in seen_h:
+            continue
+        seen_h.add(key)
+        out.append(c)
+    return out
+
+
+def _imp_parse_file(path):
+    try:
+        if os.path.getsize(path) > 100 * 1024 * 1024:
+            return {"path": path, "skip": "too_large"}
+        b = open(path, "rb").read()
+    except OSError as e:
+        return {"path": path, "skip": "read:%s" % e}
+    text = _imp_decode(b)
+    title = os.path.splitext(os.path.basename(path))[0].replace("_", " ").replace("-", " ").strip()
+    chapters = _imp_parse(text, title)
+    return {"path": path, "title": title, "wordCount": len(text),
+            "rows": [(i, c["orig"], c["title"],
+                      encode_content(c["content"]) if len(c["content"]) >= COMPRESS_THRESHOLD_CHARS else c["content"],
+                      len(c["content"]))
+                     for i, c in enumerate(chapters, 1)]}
+
+
+_IMP_SCHEMA = """
+CREATE TABLE IF NOT EXISTS books (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, author TEXT,
+    summary TEXT, status TEXT DEFAULT '连载中', sourceUrl TEXT, coverImage TEXT,
+    coverImagePath TEXT, rating INTEGER DEFAULT 0, notes TEXT,
+    wordCount INTEGER DEFAULT 0, lastReadAt TEXT, createdAt TEXT NOT NULL,
+    updatedAt TEXT NOT NULL, sourceFormat TEXT, filePath TEXT);
+CREATE TABLE IF NOT EXISTS chapters (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, bookId INTEGER NOT NULL,
+    chapterNumber INTEGER NOT NULL, originalOrder INTEGER, title TEXT NOT NULL,
+    content TEXT NOT NULL, sourceUrl TEXT, createdAt TEXT NOT NULL,
+    updatedAt TEXT, sourceFormat TEXT);
+CREATE TABLE IF NOT EXISTS tags (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE,
+    color TEXT DEFAULT '#1976D2');
+CREATE TABLE IF NOT EXISTS book_tags (
+    bookId INTEGER NOT NULL, tagId INTEGER NOT NULL, PRIMARY KEY (bookId, tagId));
+CREATE TABLE IF NOT EXISTS reading_progress (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, bookId INTEGER NOT NULL UNIQUE,
+    chapterId INTEGER NOT NULL, scrollPosition INTEGER DEFAULT 0,
+    lastReadAt TEXT, createdAt TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS bookmarks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, bookId INTEGER NOT NULL,
+    chapterId INTEGER NOT NULL, position INTEGER DEFAULT 0, title TEXT,
+    note TEXT, createdAt TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS notes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, bookId INTEGER NOT NULL,
+    chapterId INTEGER NOT NULL, position INTEGER DEFAULT 0, content TEXT NOT NULL,
+    createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS import_state (
+    path TEXT PRIMARY KEY, status INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_books_title ON books(title);
+CREATE INDEX IF NOT EXISTS idx_chapters_bookId ON chapters(bookId);
+"""
+
+
+def _imp_scan(root):
+    out = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if not d.startswith(".") and d != "#recycle"]
+        for fn in filenames:
+            if fn.startswith("._") or not fn.lower().endswith(".txt"):
+                continue
+            out.append(os.path.join(dirpath, fn))
+    return out
+
+
+def _imp_start(path, merge):
+    global IMPORT_THREAD
+    with IMPORT_LOCK:
+        if IMPORT_JOB["running"]:
+            return {"error": "已有导入任务在运行"}
+        roots = [os.path.realpath(r) for r in ARGS.library_roots]
+        if not roots:
+            return {"error": "未配置小说目录（安装参数 LIBRARY_PATH）"}
+        real = os.path.realpath(path or roots[0])
+        if not any(real == r or real.startswith(r + os.sep) for r in roots):
+            return {"error": "目录不在允许范围：%s" % " , ".join(roots)}
+        if not os.path.isdir(real):
+            return {"error": "目录不存在: %s" % real}
+        IMPORT_JOB.update({"running": True, "phase": "scanning", "total": 0,
+                           "scanned": 0, "imported": 0, "merged": 0, "skipped": 0,
+                           "errors": 0, "current": "", "startedAt": now_iso(),
+                           "finishedAt": None, "message": "扫描目录…",
+                           "cancel": False, "path": real, "merge": bool(merge)})
+        IMPORT_THREAD = threading.Thread(target=_imp_run, args=(real, bool(merge)), daemon=True)
+        IMPORT_THREAD.start()
+        return {"ok": True, "path": real, "merge": bool(merge)}
+
+
+def _imp_cancel():
+    IMPORT_JOB["cancel"] = True
+    IMPORT_JOB["message"] = "正在停止…"
+    return {"ok": True}
+
+
+def _imp_status():
+    with IMPORT_LOCK:
+        return dict(IMPORT_JOB)
+
+
+def _imp_run(root, merge):
+    import concurrent.futures as cf
+    job = IMPORT_JOB
+    t0 = time.time()
+    try:
+        con = sqlite3.connect(ARGS.user_db, timeout=60)
+        con.row_factory = sqlite3.Row
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("PRAGMA synchronous=NORMAL")
+        con.execute("PRAGMA cache_size=-200000")
+        con.executescript(_IMP_SCHEMA)
+        con.commit()
+        done = set(r[0] for r in con.execute("SELECT path FROM import_state WHERE status=1"))
+        files = _imp_scan(root)
+        todo = [p for p in files if p not in done]
+        job["total"] = len(files)
+        job["message"] = "发现 %d 个 TXT（已完成 %d），待处理 %d" % (len(files), len(done), len(todo))
+        job["phase"] = "importing"
+
+        titles = {r["title"]: r["id"] for r in con.execute("SELECT id,title FROM books")}
+        workers = int(os.environ.get("IMPORT_WORKERS", "3"))
+        n_commit = 0
+
+        def save_result(res):
+            nonlocal n_commit
+            now = now_iso()
+            if "skip" in res:
+                job["skipped"] += 1
+                con.execute("INSERT OR REPLACE INTO import_state VALUES (?,1)", (res["path"],))
+                return
+            title = res["title"]
+            rows = res["rows"]
+            if title in titles:
+                if not merge:
+                    job["skipped"] += 1
+                    con.execute("INSERT OR REPLACE INTO import_state VALUES (?,1)", (res["path"],))
+                    job["message"] = "跳过重复书名: %s" % title
+                    return
+                bid = titles[title]
+                have = set(r[0] for r in con.execute(
+                    "SELECT title FROM chapters WHERE bookId=?", (bid,)))
+                maxnum = con.execute(
+                    "SELECT COALESCE(MAX(chapterNumber),0) FROM chapters WHERE bookId=?",
+                    (bid,)).fetchone()[0]
+                added = 0
+                added_chars = 0
+                for r in rows:
+                    if r[2] in have:
+                        continue
+                    added += 1
+                    added_chars += r[4]
+                    maxnum += 1
+                    con.execute(
+                        "INSERT INTO chapters (bookId,chapterNumber,originalOrder,title,content,"
+                        "sourceUrl,createdAt,updatedAt,sourceFormat) VALUES (?,?,?,?,?,?,?,?,?)",
+                        (bid, maxnum, r[1], r[2], r[3], None, now, now, "txt"))
+                if added:
+                    con.execute(
+                        "UPDATE books SET wordCount=wordCount+?, updatedAt=? WHERE id=?",
+                        (added_chars, now, bid))
+                    job["merged"] += 1
+                else:
+                    job["skipped"] += 1
+            else:
+                cur = con.execute(
+                    "INSERT INTO books (title,author,summary,status,sourceUrl,coverImage,"
+                    "coverImagePath,rating,notes,wordCount,lastReadAt,createdAt,updatedAt,"
+                    "sourceFormat,filePath) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (title, None, None, "连载中", None, None, None, 0, None,
+                     res["wordCount"], None, now, now, "txt", res["path"]))
+                bid = cur.lastrowid
+                con.executemany(
+                    "INSERT INTO chapters (bookId,chapterNumber,originalOrder,title,content,"
+                    "sourceUrl,createdAt,updatedAt,sourceFormat) VALUES (?,?,?,?,?,?,?,?,?)",
+                    [(bid, r[0], r[1], r[2], r[3], None, now, now, "txt") for r in rows])
+                titles[title] = bid
+                job["imported"] += 1
+            con.execute("INSERT OR REPLACE INTO import_state VALUES (?,1)", (res["path"],))
+            n_commit += 1
+            if n_commit % 100 == 0:
+                con.commit()
+                el = time.time() - t0
+                rate = job["scanned"] / el if el else 0
+                remain = job["total"] - job["scanned"]
+                job["message"] = "进度 %d/%d（约 %.0f 分钟剩余）" % (
+                    job["scanned"], job["total"], remain / rate / 60 if rate else 0)
+
+        with cf.ThreadPoolExecutor(max_workers=workers) as ex:
+            it = iter(todo)
+            futs = {}
+            for _ in range(12):
+                try:
+                    p = next(it)
+                except StopIteration:
+                    break
+                futs[ex.submit(_imp_parse_file, p)] = p
+            while futs:
+                done_set, _ = cf.wait(list(futs), return_when=cf.FIRST_COMPLETED)
+                for f in done_set:
+                    p = futs.pop(f)
+                    job["scanned"] += 1
+                    job["current"] = os.path.basename(p)
+                    try:
+                        save_result(f.result())
+                    except Exception as e:  # noqa: BLE001
+                        job["errors"] += 1
+                        log("导入失败 %s: %r" % (p, e))
+                    if job["cancel"]:
+                        continue
+                    try:
+                        np = next(it)
+                        futs[ex.submit(_imp_parse_file, np)] = np
+                    except StopIteration:
+                        pass
+                if job["cancel"]:
+                    for f in list(futs):
+                        f.cancel()
+                    futs.clear()
+                    break
+        con.commit()
+        if job["cancel"]:
+            job["phase"] = "cancelled"
+            job["message"] = "已停止（已完成 %d）" % job["scanned"]
+        else:
+            job["phase"] = "indexing"
+            job["message"] = "导入完成，重建章节标题索引…"
+            try:
+                if not ARGS.demo:
+                    build_title_index()
+                job["message"] = "完成。%s" % (
+                    "已导入 %d 部 / 合并 %d / 跳过 %d / 失败 %d"
+                    % (job["imported"], job["merged"], job["skipped"], job["errors"]))
+            except Exception as e:  # noqa: BLE001
+                job["message"] = "导入完成，索引重建失败: %r" % e
+            job["phase"] = "done"
+        job["finishedAt"] = now_iso()
+        log("批量导入结束: %s" % job["message"])
+        con.close()
+    except Exception as e:  # noqa: BLE001
+        job["phase"] = "error"
+        job["message"] = "导入任务异常: %r" % e
+        log("批量导入异常: %r" % e)
+    finally:
+        job["running"] = False
+
+
 def now_iso():
     return time.strftime("%Y-%m-%dT%H:%M:%S")
 
@@ -1038,6 +1437,52 @@ def _privacy_page(privacy_html):
             "<p class=\"meta\"><a href=\"/\">返回书库</a></p>")
     return _page_skeleton("YYX书库 · 隐私政策", body)
 
+def _import_page():
+    roots = " ".join(ARGS.library_roots) if ARGS.library_roots else "/library"
+    default = ARGS.library_roots[0] if ARGS.library_roots else "/library"
+    body = (
+        "<h1>批量入库</h1>"
+        "<p>扫描 NAS 上的小说目录（TXT），自动识别章节并写入书库。"
+        "大目录在后台处理，可随时停止；完成后重启应用生效。</p>"
+        "<p class=\"meta\">允许的目录：" + html.escape(roots) +
+        "（由安装参数 LIBRARY_PATH 指定，只读挂载）</p>"
+        "<form id=\"f\" onsubmit=\"return false;\">"
+        "<label>小说目录<br><input id=\"path\" type=\"text\" value=\"" +
+        html.escape(default) + "\" style=\"width:100%;box-sizing:border-box\"></label>"
+        "<label style=\"display:block;margin-top:10px\">"
+        "<input id=\"merge\" type=\"checkbox\" checked> 同名书籍合并（追加新章节，按章节标题去重）</label>"
+        "<div style=\"margin-top:14px;display:flex;gap:10px\">"
+        "<button class=\"btn\" id=\"btnStart\" onclick=\"startImport()\">开始导入</button>"
+        "<button class=\"btn secondary\" id=\"btnStop\" onclick=\"cancelImport()\" disabled>停止</button>"
+        "</div></form>"
+        "<div id=\"box\" style=\"margin-top:18px;display:none\">"
+        "<div style=\"background:#e5e7eb;border-radius:6px;height:12px;overflow:hidden\">"
+        "<div id=\"bar\" style=\"background:#2f7d5f;height:12px;width:0%\"></div></div>"
+        "<p id=\"stat\" class=\"meta\"></p><p id=\"msg\"></p></div>"
+        '<script>'
+        'function fmt(s){return JSON.stringify(s);}'
+        'async function poll(){try{const r=await fetch("/api/import/status");const s=await r.json();'
+        'document.getElementById("box").style.display="block";'
+        'const pct=s.total?Math.floor(s.scanned*100/s.total):0;'
+        'document.getElementById("bar").style.width=pct+"%";'
+        'document.getElementById("stat").textContent="进度 "+s.scanned+"/"+s.total+" ("+pct+"%)"'
+        '+" · 新增 "+s.imported+" · 合并 "+s.merged+" · 跳过 "+s.skipped+" · 失败 "+s.errors'
+        '+(s.current?" · 当前: "+s.current:"");'
+        'document.getElementById("msg").textContent=s.message||"";'
+        'document.getElementById("btnStart").disabled=!!s.running;'
+        'document.getElementById("btnStop").disabled=!s.running;'
+        '}catch(e){}}'
+        'async function startImport(){const path=document.getElementById("path").value.trim();'
+        'const merge=document.getElementById("merge").checked;'
+        'const r=await fetch("/api/import/start",{method:"POST",headers:{"Content-Type":"application/json"},'
+        'body:JSON.stringify({path:path,merge:merge})}); const j=await r.json();'
+        'if(j.error){alert(j.error)} poll();}'
+        'async function cancelImport(){await fetch("/api/import/cancel",{method:"POST"}); poll();}'
+        'poll(); setInterval(poll,1500);'
+        '</script>')
+    return _page_skeleton("YYX书库 · 批量入库", body)
+
+
 def _fallback_privacy():
     return ("<p>本应用为本地 NAS 应用：书库文件与阅读数据（进度/书签/笔记）仅存储在本 NAS 与"
             "你的浏览器中，不向开发者或任何第三方上传。</p>")
@@ -1217,6 +1662,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self._handle_pin_challenge()
             if path == "/privacy":
                 return self._send_html(_privacy_page(self._load_privacy()))
+            if path == "/import":
+                if _pin_on() and not self._authed():
+                    self.send_response(302)
+                    self.send_header("Location", "/")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return None
+                return self._send_html(_import_page())
             if path == "/consent":
                 return self._send_html(_consent_page(self._load_privacy()))
             # 鉴权守卫：/api/*（除 health/挑战）全部需要会话（口令未开启时放行）
@@ -1237,6 +1690,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return None
+            if path == "/api/import/status":
+                return self.send_json(_imp_status())
             if path == "/api/health":
                 con = book_conn()
                 n = con.execute("SELECT COUNT(*) FROM books").fetchone()[0]
@@ -1300,6 +1755,10 @@ class Handler(BaseHTTPRequestHandler):
             if path.startswith("/api/") and not self._require_auth():
                 return None
             body = self.read_body()
+            if path == "/api/import/start":
+                return self.send_json(_imp_start(body.get("path"), body.get("merge", True)))
+            if path == "/api/import/cancel":
+                return self.send_json(_imp_cancel())
             if path == "/api/user/progress":
                 return self.send_json(user_progress_put(body))
             if path == "/api/user/bookmarks":
@@ -1385,8 +1844,19 @@ def main():
                     help="访问口令文件（0600）；非空且可读时启用口令鉴权")
     ap.add_argument("--privacy-file", default="",
                     help="隐私政策 Markdown 路径（/privacy 与同意页内容来源）")
+    ap.add_argument("--library-roots", default="",
+                    help="批量入库允许扫描的目录（冒号分隔；compose 挂载 LIBRARY_PATH）")
     ARGS = ap.parse_args()
     ARGS.demo = False
+    ARGS.user_db = ARGS.db
+    ARGS.library_roots = [x for x in (ARGS.library_roots or os.environ.get("LIBRARY_ROOTS", "/library")).split(":") if x]
+    if _db_usable(ARGS.user_db):
+        try:
+            _w = sqlite3.connect(ARGS.user_db, timeout=30)
+            _w.execute("PRAGMA journal_mode=WAL")
+            _w.close()
+        except Exception:  # noqa: BLE001
+            pass
 
     # WEB_PIN 环境变量迁移：口令不驻留进程环境（写入 0600 文件后清除）
     env_pin = os.environ.get("WEB_PIN", "").strip()
