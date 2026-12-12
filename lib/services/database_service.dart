@@ -416,12 +416,15 @@ class DatabaseService {
 
   /// 搜索书籍（书名/作者/简介/章节标题）。
   ///
+  /// [field] 决定搜索字段：'title' 仅书名（默认）、'author' 仅作者、
+  /// 'all' 书名+作者+简介；'all' 或显式 [searchContent]=true 时含章节标题。
+  ///
   /// 不做章节内容扫描（内容为 gzip blob 且无全文检索需求），
   /// 全部命中走 SQL LIKE，利用索引列，速度快、内存零开销。
   ///
   /// 查询词自动展开为简/繁变体：简体查询可命中繁体书名，反之亦然。
   /// 词典资产不可用（如纯 dart 测试环境）时回退原始查询词。
-  Future<List<Book>> searchBooks(String query, {bool searchContent = false}) async {
+  Future<List<Book>> searchBooks(String query, {bool searchContent = false, String field = 'title'}) async {
     if (query.trim().isEmpty) return [];
 
     var variants = <String>[query.trim()];
@@ -431,12 +434,22 @@ class DatabaseService {
     } catch (_) {}
     if (variants.isEmpty) return [];
 
-    // 书名/作者/简介搜索（各变体 OR）
+    // 书名/作者/简介搜索（各变体 OR；字段由 field 决定）
     final bookConds = <String>[];
     final bookArgs = <Object>[];
     for (final v in variants) {
-      bookConds.add('title LIKE ? OR author LIKE ? OR summary LIKE ?');
-      bookArgs..add('%$v%')..add('%$v%')..add('%$v%');
+      final like = '%$v%';
+      switch (field) {
+        case 'author':
+          bookConds.add('author LIKE ?');
+          bookArgs.add(like);
+        case 'all':
+          bookConds.add('title LIKE ? OR author LIKE ? OR summary LIKE ?');
+          bookArgs..add(like)..add(like)..add(like);
+        default: // 'title'（默认仅书名）
+          bookConds.add('title LIKE ?');
+          bookArgs.add(like);
+      }
     }
     final bookRows = await db.query(
       'books',
@@ -447,7 +460,7 @@ class DatabaseService {
     final bookIds = bookRows.map((r) => r['id'] as int).toSet();
 
     // 章节标题搜索（searchContent 参数保留兼容旧调用，含义为「含章节标题」）
-    if (searchContent) {
+    if (searchContent || field == 'all') {
       final titleConds = List.filled(variants.length, 'title LIKE ?').join(' OR ');
       final titleRows = await db.query(
         'chapters',

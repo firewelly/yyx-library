@@ -11,6 +11,8 @@ class LibraryState {
   final bool isLoading;
   final String? error;
   final String searchQuery;
+  /// 搜索字段：'title' 仅书名（默认）/ 'author' 仅作者 / 'all' 全部字段
+  final String searchField;
   final String? selectedStatus;
   final int? selectedTagId;
   final String sortBy;
@@ -29,6 +31,7 @@ class LibraryState {
     this.isLoading = false,
     this.error,
     this.searchQuery = '',
+    this.searchField = 'title',
     this.selectedStatus,
     this.selectedTagId,
     this.sortBy = 'createdAt',
@@ -47,6 +50,7 @@ class LibraryState {
     bool? isLoading,
     String? error,
     String? searchQuery,
+    String? searchField,
     String? selectedStatus,
     int? selectedTagId,
     String? sortBy,
@@ -64,6 +68,7 @@ class LibraryState {
       isLoading: isLoading ?? this.isLoading,
       error: error,
       searchQuery: searchQuery ?? this.searchQuery,
+      searchField: searchField ?? this.searchField,
       selectedStatus: selectedStatus ?? this.selectedStatus,
       selectedTagId: selectedTagId ?? this.selectedTagId,
       sortBy: sortBy ?? this.sortBy,
@@ -92,8 +97,8 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
       int totalCount;
 
       if (state.searchQuery.isNotEmpty) {
-        // 搜索模式：书名/作者/简介 + 章节标题（不含章节内容）
-        books = await _db.searchBooks(state.searchQuery, searchContent: true);
+        // 搜索模式：字段由 searchField 决定（默认仅书名；'all' 含章节标题）
+        books = await _db.searchBooks(state.searchQuery, field: state.searchField);
         totalCount = books.length;
       } else {
         // 浏览模式：分页加载
@@ -173,10 +178,19 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
     } catch (_) {}
   }
 
-  /// 搜索
-  Future<void> search(String query) async {
-    state = state.copyWith(searchQuery: query, page: 1);
+  /// 搜索（[field] 可选：'title'/'author'/'all'，默认沿用当前字段）
+  Future<void> search(String query, {String? field}) async {
+    state = state.copyWith(searchQuery: query, page: 1, searchField: field ?? state.searchField);
     await loadBooks();
+  }
+
+  /// 切换搜索字段（有搜索词时立即按新字段重搜）
+  Future<void> setSearchField(String field) async {
+    if (state.searchField == field) return;
+    state = state.copyWith(searchField: field);
+    if (state.searchQuery.isNotEmpty) {
+      await loadBooks();
+    }
   }
 
   /// 按标签筛选

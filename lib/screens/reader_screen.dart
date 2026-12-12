@@ -46,6 +46,23 @@ class _ReaderScreenState extends ConsumerState<ReaderScreen> {
     }
   }
 
+  /// 键盘滚动正文（方向键小幅滚动；PgUp/PgDn 按视口高度翻页）
+  void _scrollBy(double delta) {
+    if (!_scrollController.hasClients) return;
+    final max = _scrollController.position.maxScrollExtent;
+    final target = (_scrollController.offset + delta).clamp(0.0, max);
+    _scrollController.animateTo(
+      target,
+      duration: const Duration(milliseconds: 120),
+      curve: Curves.easeOut,
+    );
+  }
+
+  void _scrollByPages(int pages) {
+    if (!_scrollController.hasClients) return;
+    _scrollBy(pages * _scrollController.position.viewportDimension * 0.9);
+  }
+
   @override
   void dispose() {
     _scrollController.removeListener(_onScroll);
@@ -108,7 +125,12 @@ class _ReaderScreenState extends ConsumerState<ReaderScreen> {
 
     return CallbackShortcuts(
       bindings: <ShortcutActivator, VoidCallback>{
-        // 左右方向键翻页
+        // 上下方向键滚动正文；PgUp/PgDn 按视口翻页
+        const SingleActivator(LogicalKeyboardKey.arrowDown): () => _scrollBy(80),
+        const SingleActivator(LogicalKeyboardKey.arrowUp): () => _scrollBy(-80),
+        const SingleActivator(LogicalKeyboardKey.pageDown): () => _scrollByPages(1),
+        const SingleActivator(LogicalKeyboardKey.pageUp): () => _scrollByPages(-1),
+        // 左右方向键翻章
         const SingleActivator(LogicalKeyboardKey.arrowLeft): () {
           if (state.hasPrevious) {
             ref.read(readerProvider.notifier).previousChapter();
@@ -131,7 +153,10 @@ class _ReaderScreenState extends ConsumerState<ReaderScreen> {
           ref.read(settingsProvider.notifier).setFontSize(newSize);
         },
       },
-      child: Scaffold(
+      // autofocus 保证不点击画布时快捷键也能收到按键事件
+      child: Focus(
+        autofocus: true,
+        child: Scaffold(
         backgroundColor: rTheme.background,
         appBar: AppBar(
           backgroundColor: rTheme.surface,
@@ -396,6 +421,7 @@ class _ReaderScreenState extends ConsumerState<ReaderScreen> {
               ),
             ),
           ],
+        ),
         ),
       ),
     );

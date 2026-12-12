@@ -102,6 +102,8 @@ const Map<String, String> kEnTranslations = {
   '全选': 'Select all',
   '全部标签': 'All tags',
   '全部状态': 'All statuses',
+  '全部字段': 'All fields',
+  '搜索字段': 'Search field',
   '共 {p1} 部小说': '{p1} books in total',
   '关于': 'About',
   '关联 {p1} 本小说': '{p1} linked books',

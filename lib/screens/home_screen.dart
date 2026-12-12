@@ -39,6 +39,38 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     });
   }
 
+  /// 搜索框内的字段选择按钮（默认书名）
+  Widget _buildSearchFieldButton(WidgetRef ref, String field) {
+    const labels = {'title': '书名', 'author': '作者', 'all': '全部字段'};
+    return PopupMenuButton<String>(
+      tooltip: t('搜索字段'),
+      initialValue: field,
+      onSelected: (value) {
+        ref.read(libraryProvider.notifier).setSearchField(value);
+      },
+      itemBuilder: (context) => [
+        for (final e in labels.entries)
+          PopupMenuItem(
+            value: e.key,
+            child: Row(
+              children: [
+                if (field == e.key) const Icon(Icons.check, size: 18),
+                if (field == e.key) const SizedBox(width: 8),
+                Text(t(e.value)),
+              ],
+            ),
+          ),
+      ],
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(t(labels[field] ?? '书名'), style: const TextStyle(fontSize: 12)),
+          const Icon(Icons.arrow_drop_down, size: 18),
+        ],
+      ),
+    );
+  }
+
   /// 右上角中英文切换按钮
   Widget _buildLanguageButton(WidgetRef ref) {
     final current = ref.watch(settingsProvider).settings.language;
@@ -160,6 +192,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                     decoration: InputDecoration(
                       hintText: t('搜索小说...'),
                       prefixIcon: const Icon(Icons.search, size: 20),
+                      // 搜索字段选择（默认书名）
+                      suffixIcon: _buildSearchFieldButton(ref, library.searchField),
                       border: OutlineInputBorder(borderRadius: BorderRadius.circular(28)),
                       contentPadding: const EdgeInsets.symmetric(vertical: 0),
                       isDense: true,

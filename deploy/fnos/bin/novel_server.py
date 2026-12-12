@@ -11,6 +11,8 @@
 端点（JSON 字段与客户端模型 fromJson 对齐，与 Dart 版 API 完全一致）：
   GET  /api/health
   GET  /api/books?page&perPage&sortBy&order&tagId&status&minRating&search&variants=a,b
+       &fields=title,author,summary,chapter（默认 title；搜索结果按相关性排序：
+       书名精确 > 书名前缀 > 书名包含 > 作者 > 简介 > 章节标题）
   GET  /api/books/<id>                   （含 tags + chapterCount）
   GET  /api/books/<id>/chapters          （章节索引，不含正文）
   GET  /api/chapters/<id>                （含正文，gzip 由服务端解码）
@@ -310,6 +312,49 @@ SORT_WHITELIST = {
 }
 
 
+SEARCH_FIELDS = ("title", "author", "summary", "chapter")
+
+
+def _search_fields(q):
+    """解析搜索字段参数（默认仅书名；旧客户端不传 fields 时行为同默认）。"""
+    raw = (q.get("fields", ["title"])[0] or "title").lower()
+    fields = tuple(f.strip() for f in raw.split(",") if f.strip() in SEARCH_FIELDS)
+    return fields or ("title",)
+
+
+def _relevance_expr(variants, fields, chapter_ids):
+    """搜索相关性分级 SQL（CASE 表达式）：数值越小越靠前。
+
+    0=书名精确等于 1=书名前缀 2=书名包含 3=作者包含 4=简介包含 5=章节标题包含。
+    返回 (sql, args)；无可用分级时返回 (None, [])。
+    """
+    frags = []  # (条件SQL, 参数, 级别)
+    if "title" in fields:
+        frags.append(("(" + " OR ".join(["b.title = ?"] * len(variants)) + ")",
+                      list(variants), 0))
+        frags.append(("(" + " OR ".join(["b.title LIKE ?"] * len(variants)) + ")",
+                      [v + "%" for v in variants], 1))
+        frags.append(("(" + " OR ".join(["b.title LIKE ?"] * len(variants)) + ")",
+                      ["%" + v + "%" for v in variants], 2))
+    if "author" in fields:
+        frags.append(("(" + " OR ".join(["b.author LIKE ?"] * len(variants)) + ")",
+                      ["%" + v + "%" for v in variants], 3))
+    if "summary" in fields:
+        frags.append(("(" + " OR ".join(["b.summary LIKE ?"] * len(variants)) + ")",
+                      ["%" + v + "%" for v in variants], 4))
+    if chapter_ids:
+        frags.append(("b.id IN (%s)" % ",".join("?" * len(chapter_ids)),
+                      list(chapter_ids), 5))
+    if not frags:
+        return None, []
+    sql = "CASE WHEN %s ELSE 9 END" % " WHEN ".join(
+        "%s THEN %d" % (f, rank) for f, _, rank in frags)
+    args = []
+    for _, fa, _ in frags:
+        args += fa
+    return sql, args
+
+
 def api_books(q):
     page = max(1, int(q.get("page", ["1"])[0] or 1))
     per_page = min(200, max(1, int(q.get("perPage", ["50"])[0] or 50)))
@@ -333,16 +378,25 @@ def api_books(q):
         if v and v not in variants:
             variants.append(v)
 
+    fields = _search_fields(q)
     search_conds = []
     for v in variants:
         like = "%" + v + "%"
-        search_conds += ["b.title LIKE ?", "b.author LIKE ?", "b.summary LIKE ?"]
-        args += [like, like, like]
-    if variants and INDEX_READY:
+        if "title" in fields:
+            search_conds.append("b.title LIKE ?")
+            args.append(like)
+        if "author" in fields:
+            search_conds.append("b.author LIKE ?")
+            args.append(like)
+        if "summary" in fields:
+            search_conds.append("b.summary LIKE ?")
+            args.append(like)
+    chapter_ids = []
+    if "chapter" in fields and variants and INDEX_READY:
         try:
             sc = state_conn()
             conds = " OR ".join(["title LIKE ?"] * len(variants))
-            ids = [
+            chapter_ids = [
                 r[0]
                 for r in sc.execute(
                     "SELECT DISTINCT bookId FROM chapter_title_index WHERE "
@@ -352,9 +406,9 @@ def api_books(q):
                 )
             ]
             sc.close()
-            if ids:
-                search_conds.append("b.id IN (%s)" % ",".join("?" * len(ids)))
-                args += ids
+            if chapter_ids:
+                search_conds.append("b.id IN (%s)" % ",".join("?" * len(chapter_ids)))
+                args += chapter_ids
             elif not search_conds:
                 return {"books": [], "total": 0, "page": page, "perPage": per_page}
         except Exception as e:  # noqa: BLE001
@@ -364,14 +418,22 @@ def api_books(q):
 
     where_sql = ("WHERE " + " AND ".join(where)) if where else ""
     order_by = SORT_WHITELIST.get(sort_by, "b.createdAt")
+    rel_sql, rel_args = _relevance_expr(variants, fields, chapter_ids) if search_conds else (None, [])
     con = book_conn()
     total = con.execute(
         "SELECT COUNT(*) FROM books b " + where_sql, args
     ).fetchone()[0]
+    # 搜索结果先按相关性分级排序（书名命中优先），同级内再按用户排序
+    if rel_sql:
+        order_sql = "%s, %s %s" % (rel_sql, order_by, order)
+        list_args = args + rel_args
+    else:
+        order_sql = "%s %s" % (order_by, order)
+        list_args = args
     rows = con.execute(
-        "SELECT b.* FROM books b %s ORDER BY %s %s LIMIT ? OFFSET ?"
-        % (where_sql, order_by, order),
-        args + [per_page, (page - 1) * per_page],
+        "SELECT b.* FROM books b %s ORDER BY %s LIMIT ? OFFSET ?"
+        % (where_sql, order_sql),
+        list_args + [per_page, (page - 1) * per_page],
     ).fetchall()
     books = [book_row(con, r) for r in rows]
     con.close()
@@ -1254,7 +1316,8 @@ def _load_pin():
     try:
         with open(Handler.pin_file, "r", encoding="utf-8") as f:
             return f.read().strip()
-    except (OSError, AttributeError):
+    except (OSError, AttributeError, TypeError):
+        # TypeError：未配置 --pin-file 时 Handler.pin_file 为 None
         return ""
 
 

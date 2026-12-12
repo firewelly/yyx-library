@@ -85,17 +85,24 @@ class RemoteDatabaseService extends DatabaseService {
   }
 
   @override
-  Future<List<Book>> searchBooks(String query, {bool searchContent = false}) async {
+  Future<List<Book>> searchBooks(String query, {bool searchContent = false, String field = 'title'}) async {
     if (query.trim().isEmpty) return [];
     var variants = <String>[query.trim()];
     try {
       await ZhConverter.instance.ensureLoaded();
       variants = ZhConverter.instance.searchVariants(query);
     } catch (_) {}
+    // fields：服务端按字段过滤（书名精确/前缀/包含的相关性排序在服务端完成）
+    final fields = switch (field) {
+      'author' => 'author',
+      'all' => 'title,author,summary,chapter',
+      _ => 'title',
+    };
     final data = await _getJson('/books', {
       'perPage': '200',
       'search': query.trim(),
       'variants': variants.join(','),
+      'fields': fields,
     }) as Map;
     return [for (final row in (data['books'] as List)) _bookFrom(row)];
   }
