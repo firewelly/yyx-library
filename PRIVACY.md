@@ -1,7 +1,7 @@
 # 隐私政策 / Privacy Policy
 
 **应用名称**：YYX书库（YYX Library）
-**应用 ID**：com.firewell.novelmgt
+**应用 ID**：com.personal.firewell.novelmgt
 **开发者**：袁梦龙（个人开发者）
 **联系方式**：menglong_yuan@126.com
 **生效日期**：2026-10-05
@@ -68,7 +68,7 @@ YYX书库是一款**本地部署的书库管理与阅读工具**，运行于用�
 
 ## English Version
 
-**App**: YYX Library · **App ID**: com.firewell.novelmgt
+**App**: YYX Library · **App ID**: com.personal.firewell.novelmgt
 **Developer**: Menglong Yuan (individual developer) · **Contact**: menglong_yuan@126.com
 **Effective Date**: 2026-10-05
 

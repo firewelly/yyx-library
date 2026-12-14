@@ -103,6 +103,8 @@ class RemoteDatabaseService extends DatabaseService {
       'search': query.trim(),
       'variants': variants.join(','),
       'fields': fields,
+      // 搜索模式不用 total；大库下跳过 COUNT 全表扫描（约 10s）
+      'count': '0',
     }) as Map;
     return [for (final row in (data['books'] as List)) _bookFrom(row)];
   }

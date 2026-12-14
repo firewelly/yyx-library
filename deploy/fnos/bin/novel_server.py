@@ -302,6 +302,38 @@ def book_row(con, row):
     return m
 
 
+def book_rows(con, rows):
+    """批量组装书籍行（tags + chapterCount 各一次 GROUP BY）。
+
+    大库（数万本、章节表千万行）下逐行 book_row 的 2N 次子查询会把
+    一页 200 行拖到十几秒；批量化后毫秒级。空结果直接返回。
+    """
+    out = []
+    ids = [r["id"] for r in rows]
+    if not ids:
+        return out
+    ph = ",".join("?" * len(ids))
+    chap = dict(con.execute(
+        "SELECT bookId, COUNT(*) FROM chapters WHERE bookId IN (%s) GROUP BY bookId" % ph,
+        ids,
+    ).fetchall())
+    tags = {}
+    for r in con.execute(
+        "SELECT bt.bookId, t.id, t.name, t.color FROM tags t "
+        "INNER JOIN book_tags bt ON t.id = bt.tagId WHERE bt.bookId IN (%s) ORDER BY t.name" % ph,
+        ids,
+    ):
+        tags.setdefault(r[0], []).append({"id": r[1], "name": r[2], "color": r[3]})
+    for row in rows:
+        m = {k: row[k] for k in row.keys()}
+        m.pop("coverImage", None)
+        bid = m["id"]
+        m["tags"] = tags.get(bid, [])
+        m["chapterCount"] = chap.get(bid, 0)
+        out.append(m)
+    return out
+
+
 SORT_WHITELIST = {
     "title": "b.title",
     "wordCount": "b.wordCount",
@@ -395,17 +427,21 @@ def api_books(q):
     if "chapter" in fields and variants and INDEX_READY:
         try:
             sc = state_conn()
+            # 游标迭代去重：命中即停（大库 2167 万行下 DISTINCT 会全表扫描，
+            # 迭代到 500 个不同 bookId 即止，速度差数倍）
             conds = " OR ".join(["title LIKE ?"] * len(variants))
-            chapter_ids = [
-                r[0]
-                for r in sc.execute(
-                    "SELECT DISTINCT bookId FROM chapter_title_index WHERE "
-                    + conds
-                    + " LIMIT 500",
-                    tuple("%" + v + "%" for v in variants),
-                )
-            ]
+            cur = sc.execute(
+                "SELECT bookId FROM chapter_title_index WHERE " + conds,
+                tuple("%" + v + "%" for v in variants),
+            )
+            seen = set()
+            for (bid,) in cur:
+                if bid not in seen:
+                    seen.add(bid)
+                    if len(seen) >= 500:
+                        break
             sc.close()
+            chapter_ids = list(seen)
             if chapter_ids:
                 search_conds.append("b.id IN (%s)" % ",".join("?" * len(chapter_ids)))
                 args += chapter_ids
@@ -420,9 +456,15 @@ def api_books(q):
     order_by = SORT_WHITELIST.get(sort_by, "b.createdAt")
     rel_sql, rel_args = _relevance_expr(variants, fields, chapter_ids) if search_conds else (None, [])
     con = book_conn()
-    total = con.execute(
-        "SELECT COUNT(*) FROM books b " + where_sql, args
-    ).fetchone()[0]
+    # count=0 跳过总数（大库下 OR-LIKE 全表扫描约 10s；搜索模式客户端
+    # 不使用 total，前端搜索请求固定带 count=0）
+    with_count = (q.get("count", ["1"])[0] or "1") != "0"
+    if with_count:
+        total = con.execute(
+            "SELECT COUNT(*) FROM books b " + where_sql, args
+        ).fetchone()[0]
+    else:
+        total = None
     # 搜索结果先按相关性分级排序（书名命中优先），同级内再按用户排序
     if rel_sql:
         order_sql = "%s, %s %s" % (rel_sql, order_by, order)
@@ -435,7 +477,7 @@ def api_books(q):
         % (where_sql, order_sql),
         list_args + [per_page, (page - 1) * per_page],
     ).fetchall()
-    books = [book_row(con, r) for r in rows]
+    books = book_rows(con, rows)
     con.close()
     return {"books": books, "total": total, "page": page, "perPage": per_page}
 
