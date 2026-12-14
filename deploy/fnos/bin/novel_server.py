@@ -532,7 +532,11 @@ def api_tags():
     return {"tags": [dict(r) for r in rows]}
 
 
-def api_stats():
+_STATS_CACHE = {"ts": 0.0, "data": None}
+_STATS_TTL = 600  # 秒；大库 COUNT(chapters) 千万行全扫数十秒起，不能每请求现算
+
+
+def _compute_stats():
     con = book_conn()
     g = lambda sql, a=(): con.execute(sql, a).fetchone()[0]  # noqa: E731
     total_books = g("SELECT COUNT(*) FROM books")
@@ -564,12 +568,13 @@ def api_stats():
             "GROUP BY author ORDER BY c DESC LIMIT 10"
         )
     ]
-    recent = []
-    for r in con.execute(
-        "SELECT b.* FROM reading_progress rp INNER JOIN books b ON b.id=rp.bookId "
-        "ORDER BY rp.lastReadAt DESC LIMIT 10"
-    ):
-        recent.append(book_row(con, r))
+    recent = book_rows(
+        con,
+        con.execute(
+            "SELECT b.* FROM reading_progress rp INNER JOIN books b ON b.id=rp.bookId "
+            "ORDER BY rp.lastReadAt DESC LIMIT 10"
+        ).fetchall(),
+    )
     con.close()
     return {
         "totalBooks": total_books,
@@ -583,6 +588,15 @@ def api_stats():
         "topAuthors": top_authors,
         "recentlyRead": recent,
     }
+
+
+def api_stats():
+    now = time.time()
+    if _STATS_CACHE["data"] is not None and now - _STATS_CACHE["ts"] < _STATS_TTL:
+        return _STATS_CACHE["data"]
+    data = _compute_stats()
+    _STATS_CACHE.update(ts=now, data=data)
+    return data
 
 
 # ============================================================
@@ -979,6 +993,7 @@ def _imp_run(root, merge):
                 job["message"] = "导入完成，索引重建失败: %r" % e
             job["phase"] = "done"
         job["finishedAt"] = now_iso()
+        _STATS_CACHE["ts"] = 0.0  # 导入改动了书库，统计缓存失效
         log("批量导入结束: %s" % job["message"])
         con.close()
     except Exception as e:  # noqa: BLE001
@@ -1987,6 +2002,18 @@ def main():
     log("状态库就绪: %s" % ARGS.state_db)
 
     threading.Thread(target=build_title_index, daemon=True).start()
+
+    # 统计预计算（后台）：大库 COUNT(chapters) 千万行冷扫数十秒，
+    # 预热后统计页首开即命中 TTL 缓存
+    def _precompute_stats():
+        time.sleep(5)
+        try:
+            data = _compute_stats()
+            _STATS_CACHE.update(ts=time.time(), data=data)
+            log("统计缓存预热完成")
+        except Exception as e:  # noqa: BLE001
+            log("统计预热失败: %r" % e)
+    threading.Thread(target=_precompute_stats, daemon=True).start()
 
     Handler.pin_file = os.path.abspath(ARGS.pin_file) if ARGS.pin_file else None
     Handler.privacy_file = os.path.abspath(ARGS.privacy_file) if ARGS.privacy_file else None
