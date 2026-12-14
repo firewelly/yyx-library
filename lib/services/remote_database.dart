@@ -164,7 +164,8 @@ class RemoteDatabaseService extends DatabaseService {
 
   @override
   Future<LibraryStats> getStats() async {
-    final d = await _getJson('/stats') as Map;
+    // 大库冷启动首次统计可能整分钟（服务端会缓存，之后即时）
+    final d = await _getJson('/stats', null, const Duration(seconds: 120)) as Map;
     List<Book> booksOf(List rows) => [
           for (final row in rows) _bookFrom(row),
         ];

@@ -533,14 +533,27 @@ def api_tags():
 
 
 _STATS_CACHE = {"ts": 0.0, "data": None}
-_STATS_TTL = 600  # 秒；大库 COUNT(chapters) 千万行全扫数十秒起，不能每请求现算
+# 统计缓存无 TTL：直到批量导入完成才失效（导入钩子清空）。
+# 大库（书库 184GB、章节 2167 万行）COUNT(chapters) 要扫带正文的表，分钟级；
+# 缓存命中后统计页即时返回。totalChapters 优先用章节标题索引计数（2.1GB 轻量表，
+# 行数与 chapters 一一对应），INDEX_READY=False 时才回退 chapters 表
 
 
 def _compute_stats():
     con = book_conn()
     g = lambda sql, a=(): con.execute(sql, a).fetchone()[0]  # noqa: E731
     total_books = g("SELECT COUNT(*) FROM books")
-    total_chapters = g("SELECT COUNT(*) FROM chapters")
+    if INDEX_READY:
+        try:
+            sc = state_conn()
+            total_chapters = sc.execute(
+                "SELECT COUNT(*) FROM chapter_title_index"
+            ).fetchone()[0]
+            sc.close()
+        except Exception:  # noqa: BLE001
+            total_chapters = g("SELECT COUNT(*) FROM chapters")
+    else:
+        total_chapters = g("SELECT COUNT(*) FROM chapters")
     total_words = g("SELECT COALESCE(SUM(wordCount),0) FROM books")
     total_authors = g(
         "SELECT COUNT(DISTINCT author) FROM books WHERE author IS NOT NULL AND author!=''"
@@ -591,11 +604,10 @@ def _compute_stats():
 
 
 def api_stats():
-    now = time.time()
-    if _STATS_CACHE["data"] is not None and now - _STATS_CACHE["ts"] < _STATS_TTL:
+    if _STATS_CACHE["data"] is not None:
         return _STATS_CACHE["data"]
     data = _compute_stats()
-    _STATS_CACHE.update(ts=now, data=data)
+    _STATS_CACHE.update(ts=time.time(), data=data)
     return data
 
 
@@ -993,7 +1005,7 @@ def _imp_run(root, merge):
                 job["message"] = "导入完成，索引重建失败: %r" % e
             job["phase"] = "done"
         job["finishedAt"] = now_iso()
-        _STATS_CACHE["ts"] = 0.0  # 导入改动了书库，统计缓存失效
+        _STATS_CACHE.update(ts=0.0, data=None)  # 导入改动了书库，统计缓存失效
         log("批量导入结束: %s" % job["message"])
         con.close()
     except Exception as e:  # noqa: BLE001
