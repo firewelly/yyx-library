@@ -171,6 +171,13 @@ _state_write_lock = threading.Lock()
 def state_conn():
     con = sqlite3.connect(ARGS.state_db, timeout=30)
     con.row_factory = sqlite3.Row
+    # 大库（章节标题索引千万行）LIKE 扫描为内存/CPU 密集：加大页缓存并启用
+    # mmap，减少 HDD 冷扫描与重复扫描的 IO 开销
+    try:
+        con.execute("PRAGMA cache_size=-65536")   # 64MB
+        con.execute("PRAGMA mmap_size=1073741824")  # 1GB
+    except Exception:  # noqa: BLE001
+        pass
     return con
 
 

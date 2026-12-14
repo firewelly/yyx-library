@@ -23,8 +23,8 @@ class RemoteDatabaseService extends DatabaseService {
     return Uri.parse('$baseUrl/api$path$query');
   }
 
-  Future<Object?> _getJson(String path, [Map<String, String>? q]) async {
-    final res = await _http.get(_u(path, q)).timeout(const Duration(seconds: 30));
+  Future<Object?> _getJson(String path, [Map<String, String>? q, Duration? timeout]) async {
+    final res = await _http.get(_u(path, q)).timeout(timeout ?? const Duration(seconds: 30));
     if (res.statusCode != 200) {
       throw Exception(t('API {path} 失败: HTTP {p2}', {'path': path, 'p2': res.statusCode}));
     }
@@ -105,7 +105,9 @@ class RemoteDatabaseService extends DatabaseService {
       'fields': fields,
       // 搜索模式不用 total；大库下跳过 COUNT 全表扫描（约 10s）
       'count': '0',
-    }) as Map;
+      // 全部字段模式在大库（章节标题索引千万行、HDD 冷缓存）下扫描可达分钟级，
+      // 搜索专用放宽到 120s，避免 30s 默认超时直接报「加载失败」
+    }, const Duration(seconds: 120)) as Map;
     return [for (final row in (data['books'] as List)) _bookFrom(row)];
   }
 
