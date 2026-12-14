@@ -69,6 +69,29 @@ void main() {
       final chapters = ChapterParser.parseChapters(content);
       expect(chapters.length, greaterThanOrEqualTo(2));
     });
+
+    test('dual-title web-scraped text keeps the longer content (regression)', () {
+      // 网页抓取文本：目录区标题 + 导航行 + 正文区标题 + 正文。
+      // 旧逻辑按首现保留，会把 120 回正文全丢成「回目录/下一回」导航残章
+      // （红楼梦 120 回实测只剩 5 章）。
+      const content = '''
+第一回 start
+回目录 下一回
+第一回 start
+第一回的正文很长很长很长很长很长很长很长很长很长很长。
+第二回 middle
+回目录 下一回
+第二回 middle
+第二回的正文也很长很长很长很长很长很长很长很长很长很长。
+''';
+      final chapters = ChapterParser.parseChapters(content);
+      expect(chapters.length, 2);
+      expect(chapters[0].title, '第一回 start');
+      expect(chapters[0].content.contains('第一回的正文'), true);
+      expect(chapters[0].content.length, greaterThan('回目录 下一回'.length));
+      expect(chapters[1].title, '第二回 middle');
+      expect(chapters[1].content.contains('第二回的正文'), true);
+    });
   });
 
   group('Chinese number conversion', () {

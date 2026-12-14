@@ -755,11 +755,20 @@ def _imp_parse(text, book_title):
     without = [c for c in chapters if c["num"] <= 0]
     withn.sort(key=lambda c: c["num"])
     without.sort(key=lambda c: c["orig"])
-    seen_t, seen_h, out = set(), set(), []
+    # 同名标题去重：保留内容最长者。网页抓取的 TXT 常有「目录区 + 正文区」
+    # 双标题（先出现的是「回目录/下一回」导航残章，真正文在后），按首现保留
+    # 会把正文全丢掉（红楼梦 120 回实测只剩 5 章）。
+    by_title, order = {}, []
     for c in withn + without:
-        if c["title"] in seen_t:
-            continue
-        seen_t.add(c["title"])
+        t = c["title"]
+        if t not in by_title:
+            by_title[t] = c
+            order.append(t)
+        elif len(c["content"]) > len(by_title[t]["content"]):
+            by_title[t] = c
+    seen_h, out = set(), []
+    for t in order:
+        c = by_title[t]
         h = 0
         for ch in c["content"][:1000]:
             h = (h * 31 + ord(ch)) & 0xFFFFFFFF

@@ -263,19 +263,30 @@ class ChapterParser {
     chapters.addAll(withNumber);
     chapters.addAll(withoutNumber);
 
-    // 第一步：基于标题去重
-    final seenTitles = <String>{};
-    chapters.removeWhere((ch) {
-      if (seenTitles.contains(ch.title)) return true;
-      seenTitles.add(ch.title);
-      return false;
-    });
+    // 第一步：同名标题去重——保留内容最长者。
+    // 网页抓取的 TXT 常有「目录区 + 正文区」双标题：先出现的是
+    // 「回目录/下一回」导航残章，真正文在后；按首现保留会把正文全丢掉
+    // （红楼梦 120 回实测只剩 5 章）。
+    final byTitle = <String, ParsedChapter>{};
+    final titleOrder = <String>[];
+    for (final ch in chapters) {
+      final existing = byTitle[ch.title];
+      if (existing == null) {
+        byTitle[ch.title] = ch;
+        titleOrder.add(ch.title);
+      } else if (ch.content.length > existing.content.length) {
+        byTitle[ch.title] = ch;
+      }
+    }
+    final dedupedByTitle = <ParsedChapter>[
+      for (final t in titleOrder) byTitle[t]!,
+    ];
 
     // 第二步：基于内容相似度去重（内容完全相同视为重复）
     final seenContentHashes = <String>{};
     final uniqueChapters = <ParsedChapter>[];
-    
-    for (final ch in chapters) {
+
+    for (final ch in dedupedByTitle) {
       // 使用内容的 hash 来判断是否相同（截取前1000字符计算hash以提高效率）
       final contentHash = _computeContentHash(ch.content);
       if (!seenContentHashes.contains(contentHash)) {
@@ -287,7 +298,7 @@ class ChapterParser {
         print('警告: 发现内容重复的章节 \'${ch.title}\'，已跳过');
       }
     }
-    
+
     chapters.clear();
     chapters.addAll(uniqueChapters);
 
